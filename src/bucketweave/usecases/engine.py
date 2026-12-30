@@ -414,9 +414,10 @@ class Engine:
         question = self.db.dialect.now_sql
         if question is None or self.snapshot.config.clock:
             return
-        before = time.time_ns()
-        there = int(self.db.read(lambda tx: tx.rows(question))[0][0])
-        self._offset = there - (before + time.time_ns()) // 2_000_000
+        for _ in range(2):  # the first answer can include the time that connecting takes
+            before = time.time_ns()
+            there = int(self.db.read(lambda tx: tx.rows(question))[0][0])
+            self._offset = there - (before + time.time_ns()) // 2_000_000
 
     # Operations
 

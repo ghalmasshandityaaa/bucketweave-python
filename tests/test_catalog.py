@@ -5,6 +5,7 @@ import sqlite3
 import stat
 import sys
 import threading
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
@@ -430,11 +431,22 @@ def test_a_locked_database_is_retried_and_then_given_up(tmp_path: Path) -> None:
     holder.close()
 
 
-def test_the_time_of_the_database_server(open_client: Open, config: Any) -> None:
+def test_the_time_of_the_database_server(open_client: Open, config: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     del config["random"]
     client = open_client(config)
     offset = client.inspect().clock_offset_ms
     assert abs(offset) < 60_000
+    # The time that connecting takes is no difference between the clocks.
+    read, waits = client._engine.db.read, [0.5]
+
+    def connecting(work: Any) -> Any:
+        if waits:
+            time.sleep(waits.pop())
+        return read(work)
+
+    monkeypatch.setattr(client._engine.db, "read", connecting)
+    client._engine.measure_clock()
+    assert abs(client._engine.clock_offset - offset) < 200
     client = open_client({**config, "clock": Clock()})
     assert client.inspect().clock_offset_ms == 0
 

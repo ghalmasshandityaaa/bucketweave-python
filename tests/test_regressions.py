@@ -1408,6 +1408,7 @@ def test_a_probe_is_counted(open_client: Open, store: Memory) -> None:
     assert usage_rows(client)["mem", "requests", ""] == (0, 1)
 
 
+@pytest.mark.skipif(not Path("/proc/self/mountinfo").exists(), reason="only Linux tells what is mounted")
 def test_a_database_file_on_a_network_is_refused(
     open_client: Open, store: Memory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
