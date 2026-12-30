@@ -1,0 +1,230 @@
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: The contract is unchanged
+        working-directory: contract
+        run: find v1 -type f | LC_ALL=C sort | xargs sha256sum | diff v1.sha256 -
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --locked
+      - run: uv run ruff format --check
+      - run: uv run ruff check
+      - name: Types of the library, tests, examples, benchmarks and scripts
+        run: uv run mypy
+      - name: The documents name what is there
+        run: uv run python scripts/docs.py
+
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13", "3.14"]
+    services:
+      postgres:
+        image: postgres:18.7@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
+        env: { POSTGRES_PASSWORD: test }
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-retries 30
+      mysql:
+        image: mysql:8.4.13@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea
+        env: { MYSQL_ROOT_PASSWORD: test, MYSQL_DATABASE: test }
+        ports: ["3306:3306"]
+        options: --health-cmd "mysqladmin ping -h 127.0.0.1 -ptest" --health-interval 2s --health-retries 60
+      rustfs:
+        image: rustfs/rustfs:1.1.0@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620
+        env: { RUSTFS_ACCESS_KEY: testrustfs, RUSTFS_SECRET_KEY: testrustfs-secret-not-real, RUSTFS_CONSOLE_ENABLE: "false" }
+        ports: ["19000:9000"]
+      minio:
+        image: bitnamilegacy/minio:2025.7.23-debian-12-r3@sha256:953d489a81cc4de7975f90e07202189c4325da39b0b92470b6a13c7ea99e36cd
+        env: { MINIO_ROOT_USER: testminio, MINIO_ROOT_PASSWORD: testminio-secret-not-real }
+        ports: ["19100:9000"]
+      azurite:
+        image: mcr.microsoft.com/azure-storage/azurite:3.38.0@sha256:c26024d62bf4a5b88a40968afd217234c00e1fc9a4790dc6105d1ca7979f6eec
+        ports: ["20000:10000"]
+    env:
+      UV_PYTHON: ${{ matrix.python }}
+      BW_REQUIRE_INTEGRATION: "1"
+      BW_PG_URL: postgres://postgres:test@127.0.0.1:5432/postgres
+      BW_MYSQL_URL: mysql://root:test@127.0.0.1:3306/test
+      BW_FAULT_URL: http://127.0.0.1:18900
+      BW_S3_A_ENDPOINT: http://127.0.0.1:18333
+      BW_S3_A_REGION: us-east-1
+      BW_S3_A_BUCKET: bw-a
+      BW_S3_A_ACCESS_KEY: testseaweed
+      BW_S3_A_SECRET_KEY: testseaweed-secret-not-real
+      BW_S3_B_ENDPOINT: http://127.0.0.1:19000
+      BW_S3_B_REGION: us-east-1
+      BW_S3_B_BUCKET: bw-a
+      BW_S3_B_ACCESS_KEY: testrustfs
+      BW_S3_B_SECRET_KEY: testrustfs-secret-not-real
+      BW_S3_C_ENDPOINT: http://127.0.0.1:19100
+      BW_S3_C_REGION: us-east-1
+      BW_S3_C_BUCKET: bw-a
+      BW_S3_C_ACCESS_KEY: testminio
+      BW_S3_C_SECRET_KEY: testminio-secret-not-real
+      BW_AZURE_ENDPOINT: http://127.0.0.1:20000/devstoreaccount1
+      BW_AZURE_CONTAINER: bw-a
+      # The public development account of Azurite.
+      BW_AZURE_ACCOUNT: devstoreaccount1
+      BW_AZURE_KEY: Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==
+      BW_GCS_URL: http://127.0.0.1:14443
+      BW_GCS_BUCKET: bw-a
+      SEAWEEDFS: chrislusf/seaweedfs:4.59@sha256:99e4fa17c0e5e449e75faa67957a6216b4c342f9c5ab868474c25d5f028c3aef
+      FAKE_GCS: fsouza/fake-gcs-server:1.56.1@sha256:797ce226d62f947c009dc40246b30cfb456b8473d8241407f9d6f2c04e4d69ef
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --locked
+      - run: uv run playwright install --with-deps chromium-headless-shell
+      # A service container cannot be given arguments, and these stores need them.
+      - name: Start SeaweedFS, fake-gcs-server and the fault proxy, and create the buckets
+        run: |
+          mkdir -p "$RUNNER_TEMP/seaweedfs"
+          echo '{"identities":[{"name":"test","credentials":[{"accessKey":"'"$BW_S3_A_ACCESS_KEY"'","secretKey":"'"$BW_S3_A_SECRET_KEY"'"}],"actions":["Admin","Read","Write","List","Tagging"]}]}' > "$RUNNER_TEMP/seaweedfs/s3.json"
+          docker run -d -p 127.0.0.1:18333:8333 -v "$RUNNER_TEMP/seaweedfs:/etc/seaweedfs:ro" "$SEAWEEDFS" \
+            mini -dir=/data -ip=127.0.0.1 -ip.bind=0.0.0.0 -s3.port=8333 -s3.config=/etc/seaweedfs/s3.json -s3.port.iceberg=0 \
+            -s3.port.lance=0 -webdav=false -admin.ui=false -mq.broker=false -master.telemetry=false
+          docker run -d -p 127.0.0.1:14443:4443 "$FAKE_GCS" -scheme http -port 4443 -backend memory \
+            -public-host 127.0.0.1:14443 -external-url http://127.0.0.1:14443
+          (cd tests/faultproxy && go build -o "$RUNNER_TEMP/faultproxy" .)
+          nohup "$RUNNER_TEMP/faultproxy" -listen 127.0.0.1:18900 > /dev/null 2>&1 &
+          uv run python tests/ci_stores.py
+      - run: uv run pytest
+      - name: The wheel works alone, without and with the extras
+        run: |
+          uv build
+          uv run --isolated --no-project --with dist/*.whl python tests/consumer.py
+          wheel=$(echo dist/*.whl)
+          uv run --isolated --no-project --with "${wheel}[postgres,mysql,transforms,azure,gcs]" python tests/consumer.py
+
+  # The sources of examples/ingress against real brokers.
+  brokers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    services:
+      redis:
+        image: redis:8.12.2-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
+        ports: ["6379:6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 2s --health-retries 30
+      rabbitmq:
+        image: rabbitmq:4.3.9-management-alpine@sha256:3674bd227fb0f710a1b3808eabd57d29d0f36afcb592781b9cbcfdee9871c204
+        ports: ["5672:5672"]
+        options: --health-cmd "rabbitmq-diagnostics -q check_port_connectivity" --health-interval 5s --health-timeout 20s --health-retries 20
+      kafka:
+        image: apache/kafka:4.3.1@sha256:77e3df9054047a88b520d0cc46e16696d3b22022e1d580aeccd2632df6532837
+        ports: ["9092:9092"]
+        options: --health-cmd "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092" --health-interval 5s --health-timeout 20s --health-retries 20
+      elasticmq:
+        image: softwaremill/elasticmq-native:1.7.1@sha256:e4580ab9ad1bd5cd37b4ba04911bc5ccc8cd2d9ab4de56ece65acee71c24e05c
+        ports: ["9324:9324"]
+    env:
+      BW_REQUIRE_INTEGRATION: "1"
+      BW_EX_REDIS_URL: redis://127.0.0.1:6379
+      BW_EX_AMQP_URL: amqp://guest:guest@127.0.0.1:5672
+      BW_EX_KAFKA_URL: localhost:9092
+      BW_EX_SQS_URL: http://127.0.0.1:9324
+      BW_EX_NATS_URL: nats://127.0.0.1:4222
+      BW_EX_MQTT_URL: mqtt://127.0.0.1:1883
+      NATS: nats:2.15.4-alpine@sha256:fa092d225d8f01cf6a2e8dd0cb51f2dc9457a4cabc47996c18eb1c0bd79aa523
+      MOSQUITTO: eclipse-mosquitto:2.1.4-alpine@sha256:fa12172a051310efe5bcb7a6a11b77bd5faacb82cbacd7742aa758bf024fd8e4
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --locked
+      # These two need arguments, too.
+      - name: Start NATS and Mosquitto, and wait until everything answers
+        run: |
+          docker run -d -p 127.0.0.1:4222:4222 -p 127.0.0.1:8222:8222 "$NATS" -js -m 8222
+          docker run -d --name mosquitto -p 127.0.0.1:1883:1883 "$MOSQUITTO" mosquitto -c /mosquitto-no-auth.conf
+          curl -fsS --retry 30 --retry-delay 1 --retry-all-errors http://127.0.0.1:8222/healthz
+          curl -fsS --retry 30 --retry-delay 1 --retry-all-errors "$BW_EX_SQS_URL/?Action=ListQueues"
+          timeout 30 sh -c 'until docker exec mosquitto mosquitto_pub -t ready -m 1; do sleep 1; done'
+      - name: Every broker is used, and none is skipped
+        shell: bash
+        run: |
+          uv run pytest tests/test_example_ingress_brokers.py -rs | tee "$RUNNER_TEMP/brokers.txt"
+          ! grep -q skipped "$RUNNER_TEMP/brokers.txt"
+
+  # Without the BW_* variables, the tests with real services are skipped.
+  systems:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2025, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --locked
+      # The deselected test reads with os.pread, which Windows does not have.
+      - run: uv run pytest ${{ runner.os == 'Windows' && '--deselect tests/test_transforms.py::test_the_spool_is_private_and_goes_away' || '' }}
+
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      SYFT: anchore/syft:v1.58.0@sha256:1be4f32a53fdf0e20751603b88a26853044648089a017cc5cad7f5778a9fda03
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Build, with a bill of materials of the locked dependencies and checksums
+        run: |
+          uv build --out-dir out
+          rm -f out/.gitignore
+          uv export --locked --all-extras --no-dev --no-emit-project -o "$RUNNER_TEMP/locked.txt"
+          uv venv "$RUNNER_TEMP/locked"
+          uv pip install --python "$RUNNER_TEMP/locked/bin/python" --require-hashes -r "$RUNNER_TEMP/locked.txt"
+          docker run --rm -v "$RUNNER_TEMP/locked:/locked:ro" "$SYFT" scan dir:/locked -o cyclonedx-json > out/bucketweave-0.1.0.cdx.json
+          cd out
+          sha256sum -- * | tee "$RUNNER_TEMP/SHA256SUMS"
+          mv "$RUNNER_TEMP/SHA256SUMS" .
+      - name: Publish dry run
+        run: uv publish --dry-run --trusted-publishing never out/*.whl out/*.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: package, path: out, if-no-files-found: error }
+
+  supply-chain:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GITLEAKS: ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - name: No secret in any commit
+        run: docker run --rm -v "$PWD:/repo:ro" "$GITLEAKS" git /repo --no-banner --redact --verbose
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: No known vulnerability, development tools included
+        run: |
+          uv export --locked --all-extras --all-groups --no-emit-project -o "$RUNNER_TEMP/all.txt"
+          uvx pip-audit@2.10.1 --disable-pip -r "$RUNNER_TEMP/all.txt"
+      - name: Only licences that are allowed in what gets installed
+        run: |
+          uv export --locked --all-extras --no-dev --no-emit-project -o "$RUNNER_TEMP/run.txt"
+          uv venv "$RUNNER_TEMP/run"
+          uv pip install --python "$RUNNER_TEMP/run/bin/python" --require-hashes -r "$RUNNER_TEMP/run.txt"
+          uvx pip-licenses@6.0.2 --python "$RUNNER_TEMP/run/bin/python" --from=mixed --partial-match \
+            --allow-only="Apache;MIT;BSD;MPL-2.0;Mozilla Public License 2.0;PSF-2.0;LGPL-3.0-only"
