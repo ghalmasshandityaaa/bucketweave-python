@@ -84,11 +84,13 @@ def normalize_endpoint(endpoint: str, path: str = "endpoint") -> str:
     scheme, authority, rest = match[1].lower(), match[2].lower(), match[3].rstrip("/")
     if "@" in authority:
         raise invalid_config(path, "must not hold user info")
-    if not authority and scheme != "file":
-        raise invalid_config(path, "must name a host")
     default_port = {"http": ":80", "https": ":443"}.get(scheme)
     if default_port:
         authority = authority.removesuffix(default_port)
+        if authority.endswith(default_port):
+            raise invalid_config(path, "must not have two ports")
+    if scheme != "file" and (not authority or authority.startswith(":")):
+        raise invalid_config(path, "must name a host")
     return f"{scheme}://{authority}{rest}"
 
 

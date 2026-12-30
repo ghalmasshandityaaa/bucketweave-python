@@ -232,8 +232,9 @@ def test_mqtt(ingress: Recorded, store: Memory) -> None:
         more = [message(f"m{number}", f"m{number}") for number in range(25)]
         for payload in [*SENT, *more]:
             publisher.publish(topic, payload, qos=1).wait_for_publish(10)
+        # Not a number of outcomes: with the retry, everything else that was in flight comes again, too.
         with ingress.changed:
-            assert ingress.changed.wait_for(lambda: ingress.outcomes.count(Outcome.DONE) >= 28, 30)
+            assert ingress.changed.wait_for(lambda: store.calls["put"] >= 27, 30)
     finally:
         stop.set()
         client.disconnect()
