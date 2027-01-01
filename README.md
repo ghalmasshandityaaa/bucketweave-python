@@ -1,5 +1,7 @@
 # bucketweave
 
+[Website](https://ghalmasshandityaaa.github.io/bucketweave/) · [Python guide](https://ghalmasshandityaaa.github.io/bucketweave/docs/languages/python/) · [API reference](https://ghalmasshandityaaa.github.io/bucketweave/docs/reference/python/)
+
 Store objects in several clouds and read them back by one stable key. The library picks a provider that has room, remembers in SQL where every object is, and never makes a half-written object visible.
 
 - **It is a library.** No server, no background thread, no Redis. SQLite is the default catalog; Postgres and MySQL work too.
